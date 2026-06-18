@@ -45,6 +45,9 @@ public class ChunkMeshCollector
             return result;
         }
 
+        int totalChunks = (chunkEnd.X - chunkStart.X + 1) * (chunkEnd.Y - chunkStart.Y + 1) * (chunkEnd.Z - chunkStart.Z + 1);
+        int completedChunks = 0;
+
         for (int cy = chunkStart.Y; cy <= chunkEnd.Y; cy++)
         {
             for (int cz = chunkStart.Z; cz <= chunkEnd.Z; cz++)
@@ -52,6 +55,9 @@ public class ChunkMeshCollector
                 for (int cx = chunkStart.X; cx <= chunkEnd.X; cx++)
                 {
                     ProcessChunk(cx, cy, cz, tesselator, result, passConfig);
+                    completedChunks++;
+                    if (completedChunks % 10 == 0 || completedChunks == totalChunks)
+                        WorldExporterModSystem.WorldExporterChat($"Processing chunks: {completedChunks}/{totalChunks}");
                 }
             }
         }

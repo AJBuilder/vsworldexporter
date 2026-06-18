@@ -286,7 +286,7 @@ public class OBJExporter : IFormatExporter
 
             try
             {
-                DownloadTextureFromGPU(loadedTexture, atlasPath);
+                DownloadTextureFromGPU(loadedTexture, atlasPath, capi);
                 WorldExporterModSystem.WorldExporterChat($"Exported texture atlas {i} ({loadedTexture.Width}x{loadedTexture.Height})");
             }
             catch (Exception e)
@@ -296,26 +296,25 @@ public class OBJExporter : IFormatExporter
         }
     }
 
-    private void DownloadTextureFromGPU(LoadedTexture texture, string outputPath)
+    private void DownloadTextureFromGPU(LoadedTexture texture, string outputPath, ICoreClientAPI capi)
     {
         int width = texture.Width;
         int height = texture.Height;
+        byte[] pixels = new byte[width * height * 4];
 
-        // Bind the texture
-        GL.BindTexture(TextureTarget.Texture2D, texture.TextureId);
+        var done = new System.Threading.ManualResetEventSlim(false);
+        capi.Event.EnqueueMainThreadTask(() =>
+        {
+            GL.BindTexture(TextureTarget.Texture2D, texture.TextureId);
+            GL.GetTexImage(TextureTarget.Texture2D, 0, PixelFormat.Rgba, PixelType.UnsignedByte, pixels);
+            GL.BindTexture(TextureTarget.Texture2D, 0);
+            done.Set();
+        }, "wexporter gl download");
+        done.Wait();
 
-        // Download pixels from GPU
-        byte[] pixels = new byte[width * height * 4]; // RGBA
-        GL.GetTexImage(TextureTarget.Texture2D, 0, PixelFormat.Rgba, PixelType.UnsignedByte, pixels);
-
-        // Create SKBitmap and save
         using var bitmap = new SKBitmap(width, height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
         System.Runtime.InteropServices.Marshal.Copy(pixels, 0, bitmap.GetPixels(), pixels.Length);
-
-        // Save directly without flipping
         bitmap.Encode(SKEncodedImageFormat.Png, 100).SaveTo(File.OpenWrite(outputPath));
-
-        GL.BindTexture(TextureTarget.Texture2D, 0);
     }
 
     private int ExportTopSoilToWriter(

@@ -14,6 +14,7 @@ namespace WorldExporter
     public class WorldExporterModSystem : ModSystem
     {
         static ICoreClientAPI capi;
+        static volatile bool _isExporting = false;
 
         static string logging_prefix = "[WorldExporter]";
 
@@ -56,7 +57,7 @@ namespace WorldExporter
             }, $"world exporter chat: {message}");
         }
 
-        public void ExportCuboid(IClientWorldAccessor world, BlockPos center, int x, int y, int z, string format = "stl")
+        public void StartExportCuboid(IClientWorldAccessor world, BlockPos center, int x, int y, int z, string format = "stl")
         {
             BlockPos start = new BlockPos((int)Math.Ceiling((float)center.X - (x / 2)),
                                                             (int)Math.Ceiling((float)center.Y - (y / 2)),
@@ -66,10 +67,10 @@ namespace WorldExporter
                                                           (int)Math.Ceiling((float)center.Y + (y / 2)),
                                                           (int)Math.Ceiling((float)center.Z + (z / 2)),
                                                           center.dimension);
-            ExportCuboid(world, start, end, format);
+            StartExportCuboid(world, start, end, format);
         }
 
-        public bool ExportCuboid(IClientWorldAccessor world, BlockPos start, BlockPos end, string format = "stl")
+        public bool StartExportCuboid(IClientWorldAccessor world, BlockPos start, BlockPos end, string format = "stl")
         {
             WorldExporterLog($"ExportCuboid called with start=({start.X}, {start.Y}, {start.Z}) end=({end.X}, {end.Y}, {end.Z})");
 
@@ -82,6 +83,12 @@ namespace WorldExporter
 
             var playerChunk = world.BlockAccessor.GetChunk(playerChunkX, playerChunkY, playerChunkZ);
             WorldExporterLog($"Player chunk loaded: {playerChunk != null}, empty: {playerChunk?.Empty}");
+
+            if (_isExporting)
+            {
+                WorldExporterChat("Export already in progress.");
+                return false;
+            }
 
             if (!Path.Exists(config.outputDirectory))
             {
@@ -107,20 +114,28 @@ namespace WorldExporter
                 ? Path.Combine(config.outputDirectory, $"world_export_{timestamp}.obj")
                 : Path.Combine(config.outputDirectory, $"world_export_{timestamp}.stl");
 
-            WorldExporterChat($"Starting export on main thread...");
+            _isExporting = true;
+            WorldExporterChat("Starting export in background...");
 
-            try
+            _ = Task.Run(() =>
             {
-                var exporter = new ChunkExporter(capi, world);
-                exporter.ExportRegionToChunks(alignedStart, alignedEnd, format, outputPath, RenderPassConfig.All());
-            }
-            catch (Exception e)
-            {
-                var error = $"Failed to export {format.ToUpper()} to \"{config.outputDirectory}\".";
-                WorldExporterChat(error + " See log for more details.");
-                WorldExporterLog(error + $" Exception: {e}");
-                return false;
-            }
+                try
+                {
+                    var exporter = new ChunkExporter(capi, world);
+                    exporter.ExportRegionToChunks(alignedStart, alignedEnd, format, outputPath, RenderPassConfig.All());
+                    WorldExporterChat($"Export complete: {outputPath}");
+                }
+                catch (Exception e)
+                {
+                    var error = $"Failed to export {format.ToUpper()} to \"{config.outputDirectory}\".";
+                    WorldExporterChat(error + " See log for more details.");
+                    WorldExporterLog(error + $" Exception: {e}");
+                }
+                finally
+                {
+                    _isExporting = false;
+                }
+            });
 
             return true;
         }
@@ -166,7 +181,7 @@ namespace WorldExporter
 
                             string format = args[0] as string ?? "stl";
                             WorldExporterChat($"Exporting chunk at player position: ({chunkX}, {chunkY}, {chunkZ})");
-                            ExportCuboid((IClientWorldAccessor)args.Caller.Entity.World, start, end, format);
+                            StartExportCuboid((IClientWorldAccessor)args.Caller.Entity.World, start, end, format);
                             return TextCommandResult.Success();
                         })
                     .EndSubCommand()
@@ -186,7 +201,7 @@ namespace WorldExporter
                             int y = (int)args[2];
                             int z = (int)args[3];
                             string format = args[4] as string ?? "stl";
-                            ExportCuboid((IClientWorldAccessor)args.Caller.Entity.World, center, x, y, z, format);
+                            StartExportCuboid((IClientWorldAccessor)args.Caller.Entity.World, center, x, y, z, format);
                             return TextCommandResult.Success();
                         })
                     .EndSubCommand()
@@ -202,7 +217,7 @@ namespace WorldExporter
                             Vec3d start = (Vec3d)args[0];
                             Vec3d end = (Vec3d)args[1];
                             string format = args[2] as string ?? "stl";
-                            ExportCuboid((IClientWorldAccessor)args.Caller.Entity.World,
+                            StartExportCuboid((IClientWorldAccessor)args.Caller.Entity.World,
                                          new BlockPos(start.AsVec3i, args.Caller.Entity.Pos.Dimension),
                                          new BlockPos(end.AsVec3i, args.Caller.Entity.Pos.Dimension),
                                          format);
