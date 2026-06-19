@@ -13,6 +13,7 @@ public struct MeshDataWithPosition
     public MeshData Mesh;
     public Vec3i WorldPosition;
     public int AtlasNumber;
+    public EnumChunkRenderPass Pass;
 }
 
 public class ChunkMeshCollector
@@ -26,24 +27,54 @@ public class ChunkMeshCollector
         world = worldAccessor;
     }
 
-    public Dictionary<EnumChunkRenderPass, List<MeshDataWithPosition>> CollectChunksInRegion(
+    public IEnumerable<MeshDataWithPosition> StreamChunksInRegion(
         BlockPos regionStart,
         BlockPos regionEnd,
         RenderPassConfig passConfig)
     {
-        var result = new Dictionary<EnumChunkRenderPass, List<MeshDataWithPosition>>();
-
-        Vec3i chunkStart = RoundToChunkCoordinate(regionStart);
-        Vec3i chunkEnd = RoundUpToChunkCoordinate(regionEnd);
+        Vec3i chunkStart = new Vec3i(regionStart.X / 32, regionStart.Y / 32, regionStart.Z / 32);
+        Vec3i chunkEnd = new Vec3i((regionEnd.X + 31) / 32, (regionEnd.Y + 31) / 32, (regionEnd.Z + 31) / 32);
 
         WorldExporterModSystem.WorldExporterLog($"Chunk range: ({chunkStart.X}, {chunkStart.Y}, {chunkStart.Z}) to ({chunkEnd.X}, {chunkEnd.Y}, {chunkEnd.Z})");
 
-        var tesselator = GetChunkTesselator();
-        if (tesselator == null)
+        ChunkTesselator tesselator;
+        try
         {
-            WorldExporterModSystem.WorldExporterLog("Failed to access ChunkTesselator");
-            return result;
+            var clientMain = capi.World as ClientMain;
+            tesselator = clientMain?.TerrainChunkTesselator;
+            if (tesselator == null)
+            {
+                WorldExporterModSystem.WorldExporterLog("Cannot access ChunkTesselator via ClientMain");
+                yield break;
+            }
         }
+        catch (Exception e)
+        {
+            WorldExporterModSystem.WorldExporterLog($"Error accessing ChunkTesselator: {e.Message}");
+            yield break;
+        }
+
+        var tessChunkType = typeof(TesselatedChunk);
+        var f_chunk = tessChunkType.GetField("chunk", BindingFlags.Instance | BindingFlags.NonPublic);
+        var f_cullVisible = tessChunkType.GetField("CullVisible", BindingFlags.Instance | BindingFlags.NonPublic);
+        var f_positionX = tessChunkType.GetField("positionX", BindingFlags.Instance | BindingFlags.NonPublic);
+        var f_positionYAndDimension = tessChunkType.GetField("positionYAndDimension", BindingFlags.Instance | BindingFlags.NonPublic);
+        var f_positionZ = tessChunkType.GetField("positionZ", BindingFlags.Instance | BindingFlags.NonPublic);
+        var f_centerParts = tessChunkType.GetField("centerParts", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        var f_edgeParts = tessChunkType.GetField("edgeParts", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
+        var tesselatorType = tesselator.GetType();
+        var f_started = tesselatorType.GetField("started", BindingFlags.Instance | BindingFlags.NonPublic);
+        var f_blocksFast = tesselatorType.GetField("blocksFast", BindingFlags.Instance | BindingFlags.NonPublic);
+        var f_lightConverter = tesselatorType.GetField("lightConverter", BindingFlags.Instance | BindingFlags.NonPublic);
+        var f_vars = tesselatorType.GetField("vars", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+        var partType = typeof(TesselatedChunkPart);
+        var p_pass = partType.GetField("pass", BindingFlags.Instance | BindingFlags.NonPublic);
+        var p_meshLod0 = partType.GetField("modelDataLod0", BindingFlags.Instance | BindingFlags.NonPublic);
+        var p_meshLod1 = partType.GetField("modelDataLod1", BindingFlags.Instance | BindingFlags.NonPublic);
+        var p_meshLod2Near = partType.GetField("modelDataNotLod2Far", BindingFlags.Instance | BindingFlags.NonPublic);
+        var p_atlas = partType.GetField("atlasNumber", BindingFlags.Instance | BindingFlags.NonPublic);
 
         int totalChunks = (chunkEnd.X - chunkStart.X + 1) * (chunkEnd.Y - chunkStart.Y + 1) * (chunkEnd.Z - chunkStart.Z + 1);
         int completedChunks = 0;
@@ -54,307 +85,163 @@ public class ChunkMeshCollector
             {
                 for (int cx = chunkStart.X; cx <= chunkEnd.X; cx++)
                 {
-                    ProcessChunk(cx, cy, cz, tesselator, result, passConfig);
+                    var chunk = world.BlockAccessor.GetChunk(cx, cy, cz);
+                    if (chunk == null || chunk.Empty)
+                    {
+                        completedChunks++;
+                        continue;
+                    }
+
+                    var clientChunk = (ClientChunk)chunk;
+                    bool unpacked = false;
+                    try
+                    {
+                        clientChunk.Unpack_ReadOnly();
+                        unpacked = true;
+                    }
+                    catch (Exception e)
+                    {
+                        WorldExporterModSystem.WorldExporterLog($"Failed to unpack chunk ({cx}, {cy}, {cz}): {e.Message}");
+                    }
+                    if (!unpacked) { completedChunks++; continue; }
+
+                    bool neighborsOk = true;
+                    for (int dy = -1; dy <= 1 && neighborsOk; dy++)
+                        for (int dz = -1; dz <= 1 && neighborsOk; dz++)
+                            for (int dx = -1; dx <= 1 && neighborsOk; dx++)
+                            {
+                                if (cy == 0 && dy == -1) continue;
+                                if (world.BlockAccessor.GetChunk(cx + dx, cy + dy, cz + dz) == null)
+                                {
+                                    WorldExporterModSystem.WorldExporterLog($"Chunk ({cx}, {cy}, {cz}) neighbor ({cx + dx}, {cy + dy}, {cz + dz}) not loaded - skipping");
+                                    neighborsOk = false;
+                                }
+                            }
+                    if (!neighborsOk) { completedChunks++; continue; }
+
+                    object tessChunk;
+                    try
+                    {
+                        tessChunk = Activator.CreateInstance(tessChunkType);
+                        f_chunk.SetValue(tessChunk, clientChunk);
+                        f_cullVisible.SetValue(tessChunk, clientChunk.CullVisible);
+                        f_positionX.SetValue(tessChunk, cx * 32);
+                        f_positionYAndDimension.SetValue(tessChunk, cy * 32);
+                        f_positionZ.SetValue(tessChunk, cz * 32);
+                    }
+                    catch (Exception e)
+                    {
+                        WorldExporterModSystem.WorldExporterLog($"Failed to prepare TesselatedChunk for ({cx}, {cy}, {cz}): {e.Message}");
+                        completedChunks++;
+                        continue;
+                    }
+
+                    Vec3i worldPos = new Vec3i(cx * 32, cy * 32, cz * 32);
+
+                    lock (tesselator.ReloadLock)
+                    {
+                        bool tesselatorReady = true;
+                        bool nowProcessed = false;
+                        Array centerParts = null;
+                        Array edgeParts = null;
+
+                        try
+                        {
+                            if (!(bool)(f_started?.GetValue(tesselator) ?? false))
+                            {
+                                WorldExporterModSystem.WorldExporterLog($"ChunkTesselator not started - skipping chunk ({cx}, {cy}, {cz})");
+                                tesselatorReady = false;
+                            }
+                            else if (f_blocksFast?.GetValue(tesselator) == null)
+                            {
+                                WorldExporterModSystem.WorldExporterLog($"ChunkTesselator.blocksFast is null - skipping chunk ({cx}, {cy}, {cz})");
+                                tesselatorReady = false;
+                            }
+                            else if (f_lightConverter?.GetValue(tesselator) == null)
+                            {
+                                WorldExporterModSystem.WorldExporterLog($"ChunkTesselator.lightConverter is null - skipping chunk ({cx}, {cy}, {cz})");
+                                tesselatorReady = false;
+                            }
+
+                            if (tesselatorReady)
+                            {
+                                var vars = f_vars?.GetValue(tesselator);
+                                if (vars != null)
+                                {
+                                    var varsType = vars.GetType();
+                                    var blockEntitiesField = varsType.GetField("blockEntitiesOfChunk", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                                    blockEntitiesField?.SetValue(vars, clientChunk.BlockEntities);
+
+                                    var rainHeightMapField = varsType.GetField("rainHeightMap", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                                    if (rainHeightMapField != null)
+                                    {
+                                        var mapChunk = clientChunk.MapChunk;
+                                        var rainHeightMap = mapChunk?.RainHeightMap ?? CreateDummyHeightMap();
+                                        rainHeightMapField.SetValue(vars, rainHeightMap);
+                                    }
+                                }
+
+                                tesselator.NowProcessChunk(cx, cy, cz, (TesselatedChunk)tessChunk, skipChunkCenter: false);
+                                nowProcessed = true;
+
+                                centerParts = f_centerParts?.GetValue(tessChunk) as Array;
+                                edgeParts = f_edgeParts?.GetValue(tessChunk) as Array;
+                            }
+                        }
+                        catch (Exception e)
+                        {
+                            WorldExporterModSystem.WorldExporterLog($"Error processing chunk ({cx}, {cy}, {cz}): {e.Message}");
+                        }
+
+                        if (nowProcessed)
+                        {
+                            foreach (var part in IterateParts(centerParts, edgeParts))
+                            {
+                                if (part == null) continue;
+
+                                EnumChunkRenderPass pass;
+                                MeshData meshLod0, meshLod1, meshLod2Near;
+                                int atlasNumber;
+                                try
+                                {
+                                    pass = (EnumChunkRenderPass)p_pass.GetValue(part);
+                                    if (!passConfig.ShouldExport(pass)) continue;
+
+                                    meshLod0 = p_meshLod0.GetValue(part) as MeshData;
+                                    meshLod1 = p_meshLod1.GetValue(part) as MeshData;
+                                    meshLod2Near = p_meshLod2Near.GetValue(part) as MeshData;
+                                    atlasNumber = (int)p_atlas.GetValue(part);
+                                }
+                                catch (Exception e)
+                                {
+                                    WorldExporterModSystem.WorldExporterLog($"Failed reading part for chunk ({cx}, {cy}, {cz}): {e.Message}");
+                                    continue;
+                                }
+
+                                if (meshLod0 != null && meshLod0.VerticesCount > 0)
+                                    yield return new MeshDataWithPosition { Mesh = meshLod0, WorldPosition = worldPos, AtlasNumber = atlasNumber, Pass = pass };
+                                if (meshLod1 != null && meshLod1.VerticesCount > 0)
+                                    yield return new MeshDataWithPosition { Mesh = meshLod1, WorldPosition = worldPos, AtlasNumber = atlasNumber, Pass = pass };
+                                if (meshLod2Near != null && meshLod2Near.VerticesCount > 0)
+                                    yield return new MeshDataWithPosition { Mesh = meshLod2Near, WorldPosition = worldPos, AtlasNumber = atlasNumber, Pass = pass };
+                            }
+                        }
+                    }
+
                     completedChunks++;
                     if (completedChunks % 10 == 0 || completedChunks == totalChunks)
                         WorldExporterModSystem.WorldExporterChat($"Processing chunks: {completedChunks}/{totalChunks}");
                 }
             }
         }
-
-        return result;
     }
 
-    private void ProcessChunk(
-        int chunkX,
-        int chunkY,
-        int chunkZ,
-        ChunkTesselator tesselator,
-        Dictionary<EnumChunkRenderPass, List<MeshDataWithPosition>> output,
-        RenderPassConfig passConfig)
+    private static IEnumerable<object> IterateParts(Array centerParts, Array edgeParts)
     {
-        WorldExporterModSystem.WorldExporterLog($"ProcessChunk attempting chunk ({chunkX}, {chunkY}, {chunkZ})");
-
-        var chunk = world.BlockAccessor.GetChunk(chunkX, chunkY, chunkZ);
-        WorldExporterModSystem.WorldExporterLog($"  GetChunk returned: {chunk != null}, empty: {chunk?.Empty}");
-
-        if (chunk == null || chunk.Empty)
-        {
-            WorldExporterModSystem.WorldExporterLog($"  Chunk ({chunkX}, {chunkY}, {chunkZ}) not loaded or empty - skipping");
-            return;
-        }
-
-        // Unpack the chunk data like the game does
-        var clientChunk = (ClientChunk)chunk;
-        try
-        {
-            clientChunk.Unpack_ReadOnly();
-        }
-        catch (Exception e)
-        {
-            WorldExporterModSystem.WorldExporterLog($"Failed to unpack chunk ({chunkX}, {chunkY}, {chunkZ}): {e.Message}");
-            return;
-        }
-
-        // Check that all neighboring chunks are loaded (ChunkTesselator needs them for extended chunk data)
-        // Note: For Y=0 chunks, Y=-1 neighbors will be EmptyChunk, which is fine
-
-        for (int dy = -1; dy <= 1; dy++)
-        {
-            for (int dz = -1; dz <= 1; dz++)
-            {
-                for (int dx = -1; dx <= 1; dx++)
-                {
-                    // Skip checking Y=-1 neighbors for chunks at world bottom
-                    if (chunkY == 0 && dy == -1)
-                        continue;
-
-                    var neighborChunk = world.BlockAccessor.GetChunk(chunkX + dx, chunkY + dy, chunkZ + dz);
-                    if (neighborChunk == null)
-                    {
-                        WorldExporterModSystem.WorldExporterLog($"Chunk ({chunkX}, {chunkY}, {chunkZ}) neighbor ({chunkX + dx}, {chunkY + dy}, {chunkZ + dz}) not loaded - skipping");
-                        return;
-                    }
-                }
-            }
-        }
-
-        var tessChunk = Activator.CreateInstance(typeof(TesselatedChunk));
-
-        var tessChunkType = typeof(TesselatedChunk);
-        tessChunkType.GetField("chunk", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tessChunk, (ClientChunk)chunk);
-        tessChunkType.GetField("CullVisible", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tessChunk, ((ClientChunk)chunk).CullVisible);
-        tessChunkType.GetField("positionX", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tessChunk, chunkX * 32);
-        tessChunkType.GetField("positionYAndDimension", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tessChunk, chunkY * 32);
-        tessChunkType.GetField("positionZ", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tessChunk, chunkZ * 32);
-
-        try
-        {
-            lock (tesselator.ReloadLock)
-            {
-                // Validate ChunkTesselator state
-                var tesselatorType = tesselator.GetType();
-
-                var startedField = tesselatorType.GetField("started", BindingFlags.Instance | BindingFlags.NonPublic);
-                bool started = (bool)(startedField?.GetValue(tesselator) ?? false);
-                if (!started)
-                {
-                    WorldExporterModSystem.WorldExporterLog($"ChunkTesselator not started - skipping chunk ({chunkX}, {chunkY}, {chunkZ})");
-                    return;
-                }
-
-                var blocksFastField = tesselatorType.GetField("blocksFast", BindingFlags.Instance | BindingFlags.NonPublic);
-                var blocksFast = blocksFastField?.GetValue(tesselator);
-                if (blocksFast == null)
-                {
-                    WorldExporterModSystem.WorldExporterLog($"ChunkTesselator.blocksFast is null - skipping chunk ({chunkX}, {chunkY}, {chunkZ})");
-                    return;
-                }
-
-                var lightConverterField = tesselatorType.GetField("lightConverter", BindingFlags.Instance | BindingFlags.NonPublic);
-                var lightConverter = lightConverterField?.GetValue(tesselator);
-                if (lightConverter == null)
-                {
-                    WorldExporterModSystem.WorldExporterLog($"ChunkTesselator.lightConverter is null - skipping chunk ({chunkX}, {chunkY}, {chunkZ})");
-                    return;
-                }
-
-                // Set vars fields that ChunkTesselator expects
-                var vars = tesselatorType.GetField("vars", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(tesselator);
-                if (vars != null)
-                {
-                    var varsType = vars.GetType();
-
-                    // Set blockEntitiesOfChunk
-                    var blockEntitiesField = varsType.GetField("blockEntitiesOfChunk", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                    if (blockEntitiesField != null)
-                    {
-                        blockEntitiesField.SetValue(vars, ((ClientChunk)chunk).BlockEntities);
-                    }
-
-                    // Set rainHeightMap
-                    var rainHeightMapField = varsType.GetField("rainHeightMap", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                    if (rainHeightMapField != null)
-                    {
-                        var mapChunk = ((ClientChunk)chunk).MapChunk;
-                        var rainHeightMap = mapChunk?.RainHeightMap ?? CreateDummyHeightMap();
-                        rainHeightMapField.SetValue(vars, rainHeightMap);
-                    }
-                }
-
-                // Debug: Check chunksNearby array before calling NowProcessChunk
-                var chunksNearbyField = tesselatorType.GetField("chunksNearby", BindingFlags.Instance | BindingFlags.NonPublic);
-                var chunksNearby = chunksNearbyField?.GetValue(tesselator) as Array;
-                if (chunksNearby != null)
-                {
-                    int nullCount = 0;
-                    for (int i = 0; i < chunksNearby.Length; i++)
-                    {
-                        if (chunksNearby.GetValue(i) == null)
-                            nullCount++;
-                    }
-                    if (nullCount > 0)
-                    {
-                        WorldExporterModSystem.WorldExporterLog($"WARNING: chunksNearby has {nullCount} null entries before NowProcessChunk for chunk ({chunkX}, {chunkY}, {chunkZ})");
-                    }
-                }
-
-                WorldExporterModSystem.WorldExporterLog($"Calling NowProcessChunk for chunk ({chunkX}, {chunkY}, {chunkZ})");
-
-                int vertexCount = tesselator.NowProcessChunk(chunkX, chunkY, chunkZ, (TesselatedChunk)tessChunk, skipChunkCenter: false);
-                WorldExporterModSystem.WorldExporterLog($"NowProcessChunk completed for chunk ({chunkX}, {chunkY}, {chunkZ}), returned {vertexCount} vertices");
-
-                // Access tessChunk.centerParts and tessChunk.edgeParts which should be populated by NowProcessChunk
-                Vec3i worldPos = new Vec3i(chunkX * 32, chunkY * 32, chunkZ * 32);
-
-                var centerPartsField = tessChunkType.GetField("centerParts", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                var edgePartsField = tessChunkType.GetField("edgeParts", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-
-                var centerParts = centerPartsField?.GetValue(tessChunk) as Array;
-                var edgeParts = edgePartsField?.GetValue(tessChunk) as Array;
-
-                WorldExporterModSystem.WorldExporterLog($"  centerParts: {centerParts?.Length ?? 0} parts, edgeParts: {edgeParts?.Length ?? 0} parts");
-
-                if (centerParts != null)
-                {
-                    WorldExporterModSystem.WorldExporterLog($"    ProcessChunkParts: processing {centerParts.Length} center parts");
-                    ProcessChunkParts(centerParts, worldPos, output, passConfig);
-                }
-
-                if (edgeParts != null)
-                {
-                    WorldExporterModSystem.WorldExporterLog($"    ProcessChunkParts: processing {edgeParts.Length} edge parts");
-                    ProcessChunkParts(edgeParts, worldPos, output, passConfig);
-                }
-            }
-        }
-        catch (Exception e)
-        {
-            WorldExporterModSystem.WorldExporterLog($"Error processing chunk ({chunkX}, {chunkY}, {chunkZ}): {e.Message}");
-        }
-    }
-
-    private void ProcessChunkParts(
-        Array parts,
-        Vec3i worldPos,
-        Dictionary<EnumChunkRenderPass, List<MeshDataWithPosition>> output,
-        RenderPassConfig passConfig)
-    {
-        if (parts == null)
-        {
-            WorldExporterModSystem.WorldExporterLog("    ProcessChunkParts: parts is null");
-            return;
-        }
-
-        WorldExporterModSystem.WorldExporterLog($"    ProcessChunkParts: processing {parts.Length} parts");
-
-        var partType = typeof(TesselatedChunkPart);
-        var passField = partType.GetField("pass", BindingFlags.Instance | BindingFlags.NonPublic);
-        var meshLod0Field = partType.GetField("modelDataLod0", BindingFlags.Instance | BindingFlags.NonPublic);
-        var meshLod1Field = partType.GetField("modelDataLod1", BindingFlags.Instance | BindingFlags.NonPublic);
-        var meshLod2NearField = partType.GetField("modelDataNotLod2Far", BindingFlags.Instance | BindingFlags.NonPublic);
-        var meshLod2FarField = partType.GetField("modelDataLod2Far", BindingFlags.Instance | BindingFlags.NonPublic);
-        var atlasField = partType.GetField("atlasNumber", BindingFlags.Instance | BindingFlags.NonPublic);
-
-        if (passField == null) WorldExporterModSystem.WorldExporterLog("    ERROR: passField is null!");
-        if (meshLod0Field == null) WorldExporterModSystem.WorldExporterLog("    ERROR: meshLod0Field is null!");
-        if (atlasField == null) WorldExporterModSystem.WorldExporterLog("    ERROR: atlasField is null!");
-
-        int partIndex = 0;
-        foreach (var part in parts)
-        {
-            if (part == null)
-            {
-                partIndex++;
-                continue;
-            }
-
-            WorldExporterModSystem.WorldExporterLog($"      Part {partIndex}: part type = {part.GetType().Name}");
-
-            var pass = (EnumChunkRenderPass)passField.GetValue(part);
-            WorldExporterModSystem.WorldExporterLog($"      Part {partIndex}: pass={pass}");
-
-            if (!passConfig.ShouldExport(pass))
-            {
-                WorldExporterModSystem.WorldExporterLog($"      Part {partIndex}: skipping (pass not configured for export)");
-                partIndex++;
-                continue;
-            }
-
-            // Check all LOD levels to see which one has mesh data
-            var meshLod0 = meshLod0Field.GetValue(part) as MeshData;
-            var meshLod1 = meshLod1Field.GetValue(part) as MeshData;
-            var meshLod2Near = meshLod2NearField.GetValue(part) as MeshData;
-            var meshLod2Far = meshLod2FarField.GetValue(part) as MeshData;
-
-            WorldExporterModSystem.WorldExporterLog($"      Part {partIndex}: LOD0 vertices={meshLod0?.VerticesCount ?? 0}, LOD1 vertices={meshLod1?.VerticesCount ?? 0}, LOD2Near vertices={meshLod2Near?.VerticesCount ?? 0}, LOD2Far vertices={meshLod2Far?.VerticesCount ?? 0}");
-
-            // The engine keeps 4 separate GPU buffers per chunk part for efficient LOD switching:
-            //   Lod0      - special close-up detail (blocks with lod0shape, not surrounded)
-            //   Lod1      - regular blocks with NO lod2shape (same mesh at all distances)
-            //   Lod2Near  - full-detail mesh for blocks that HAVE a lod2shape
-            //   Lod2Far   - simplified mesh for those same blocks, shown only at far distance
-            //
-            // At close/medium distance the game draws: Lod0 + Lod1 + Lod2Near
-            // At far (Lod2Far) distance it draws:      Lod1 + Lod2Far
-            //   (Lod2Near is swapped for Lod2Far — swapping one buffer is cheaper than rebuilding)
-            //
-            // Lod1 and Lod2Near are the same detail level, kept separate only for that buffer swap.
-            // For export we want maximum detail: include all three, skip only Lod2Far (simplified).
-            bool hasAnyMesh = (meshLod0 != null && meshLod0.VerticesCount > 0)
-                           || (meshLod1 != null && meshLod1.VerticesCount > 0)
-                           || (meshLod2Near != null && meshLod2Near.VerticesCount > 0);
-            if (!hasAnyMesh)
-            {
-                WorldExporterModSystem.WorldExporterLog($"      Part {partIndex}: No mesh data at any LOD level");
-                partIndex++;
-                continue;
-            }
-
-            if (!output.ContainsKey(pass))
-                output[pass] = new List<MeshDataWithPosition>();
-
-            int atlasNumber = (int)atlasField.GetValue(part);
-
-            if (meshLod0 != null && meshLod0.VerticesCount > 0)
-                output[pass].Add(new MeshDataWithPosition { Mesh = meshLod0.Clone(), WorldPosition = worldPos, AtlasNumber = atlasNumber });
-            if (meshLod1 != null && meshLod1.VerticesCount > 0)
-                output[pass].Add(new MeshDataWithPosition { Mesh = meshLod1.Clone(), WorldPosition = worldPos, AtlasNumber = atlasNumber });
-            if (meshLod2Near != null && meshLod2Near.VerticesCount > 0)
-                output[pass].Add(new MeshDataWithPosition { Mesh = meshLod2Near.Clone(), WorldPosition = worldPos, AtlasNumber = atlasNumber });
-
-            partIndex++;
-        }
-    }
-
-    private ChunkTesselator GetChunkTesselator()
-    {
-        try
-        {
-            var clientMain = capi.World as ClientMain;
-            if (clientMain?.TerrainChunkTesselator == null)
-            {
-                WorldExporterModSystem.WorldExporterLog("Cannot access ChunkTesselator via ClientMain");
-                return null;
-            }
-
-            return clientMain.TerrainChunkTesselator;
-        }
-        catch (Exception e)
-        {
-            WorldExporterModSystem.WorldExporterLog($"Error accessing ChunkTesselator: {e.Message}");
-            return null;
-        }
-    }
-
-    private Vec3i RoundToChunkCoordinate(BlockPos pos)
-    {
-        return new Vec3i(pos.X / 32, pos.Y / 32, pos.Z / 32);
-    }
-
-    private Vec3i RoundUpToChunkCoordinate(BlockPos pos)
-    {
-        return new Vec3i((pos.X + 31) / 32, (pos.Y + 31) / 32, (pos.Z + 31) / 32);
+        if (centerParts != null)
+            foreach (var p in centerParts) yield return p;
+        if (edgeParts != null)
+            foreach (var p in edgeParts) yield return p;
     }
 
     public BlockPos RoundToChunkBoundary(BlockPos pos)
@@ -379,9 +266,7 @@ public class ChunkMeshCollector
         ushort[] heightMap = new ushort[mapChunkSize * mapChunkSize];
         ushort maxHeight = (ushort)(world.BlockAccessor.MapSizeY - 1);
         for (int i = 0; i < heightMap.Length; i++)
-        {
             heightMap[i] = maxHeight;
-        }
         return heightMap;
     }
 }

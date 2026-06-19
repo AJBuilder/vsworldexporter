@@ -123,7 +123,6 @@ namespace WorldExporter
                 {
                     var exporter = new ChunkExporter(capi, world);
                     exporter.ExportRegionToChunks(alignedStart, alignedEnd, format, outputPath, RenderPassConfig.All());
-                    WorldExporterChat($"Export complete: {outputPath}");
                 }
                 catch (Exception e)
                 {

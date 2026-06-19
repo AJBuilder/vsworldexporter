@@ -1,6 +1,4 @@
 using System;
-using System.Collections.Generic;
-using System.Linq;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
@@ -28,29 +26,21 @@ public class ChunkExporter
     {
         passConfig ??= RenderPassConfig.All();
 
-        WorldExporterModSystem.WorldExporterChat("Collecting chunk mesh data...");
-
-        var collector = new ChunkMeshCollector(capi, world);
-        var meshData = collector.CollectChunksInRegion(regionStart, regionEnd, passConfig);
-
-        int totalMeshes = meshData.Values.Sum(list => list.Count);
-        WorldExporterModSystem.WorldExporterChat($"Collected {totalMeshes} meshes across {meshData.Count} render passes");
-
-        if (totalMeshes == 0)
-        {
-            WorldExporterModSystem.WorldExporterChat("No meshes to export!");
-            return;
-        }
-
         WorldExporterModSystem.WorldExporterChat($"Exporting to {format.ToUpper()}...");
 
-        IFormatExporter exporter = format.ToLower() switch
-        {
-            "stl" => new STLExporter(),
-            "obj" => new OBJExporter(),
-            _ => throw new ArgumentException($"Unknown format: {format}")
-        };
+        var collector = new ChunkMeshCollector(capi, world);
+        var stream = collector.StreamChunksInRegion(regionStart, regionEnd, passConfig);
 
-        exporter.Export(meshData, regionStart, outputPath, capi);
+        switch (format.ToLower())
+        {
+            case "stl":
+                STLExporter.Export(stream, regionStart, outputPath, capi);
+                break;
+            case "obj":
+                OBJExporter.Export(stream, regionStart, outputPath, capi);
+                break;
+            default:
+                throw new ArgumentException($"Unknown format: {format}");
+        }
     }
 }
